@@ -1,0 +1,18 @@
+# runtime state (sources, runs, ledger, sfx, cache)
+.clipper/
+# local environments / builds
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+# downloaded tools (not committed)
+tools/
+# generated test footage (scripts/make_sample.py recreates it)
+tests/fixtures/sample.mp4
+tests/fixtures/*.wav
+# scratch
+*.log
