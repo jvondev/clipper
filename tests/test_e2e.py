@@ -87,6 +87,7 @@ def test_full_pipeline(sample, tmp_path, capsys):
     # preview render + QA
     prev = jrun(base + ["render", run_id, "--preview"], capsys)
     assert prev["mode"] == "preview"
+    assert prev["beats"] == 4 and prev["cache_hits"] + prev["cache_misses"] == 4
     assert Path(prev["out"]).exists() and prev["size_bytes"] > 20_000
     qa_prev = jrun(base + ["qa", run_id], capsys)
     assert qa_prev["status"] == "pass", qa_prev
@@ -96,6 +97,9 @@ def test_full_pipeline(sample, tmp_path, capsys):
     assert fin["mode"] == "final" and fin["width"] == 1080 and fin["height"] == 1920
     out_path = Path(fin["out"])
     assert out_path.exists() and out_path.stat().st_size > 100_000
+    # a second final render reuses all four cached beat masters
+    fin2 = jrun(base + ["render", run_id], capsys)
+    assert fin2["cache_hits"] == 4 and fin2["cache_misses"] == 0
     qa = jrun(base + ["qa", run_id], capsys)
     assert qa["status"] == "pass", qa
     names = {c["name"] for c in qa["checks"]}
@@ -116,6 +120,16 @@ def test_full_pipeline(sample, tmp_path, capsys):
     vedit = json.loads((home / "runs" / v0 / "edit.json").read_text(encoding="utf-8"))
     assert vedit["segments"][0]["unit"] == "u002" and vedit["segments"][0]["role"] == "hook"
     assert all(s.get("unit") != "u002" for s in vedit["segments"][1:])
+    # variant preview reuses the four preview beat masters from the base run
+    vprev = jrun(base + ["render", v0, "--preview"], capsys)
+    assert vprev["beats"] == 4 and vprev["cache_hits"] == 4 and vprev["cache_misses"] == 0
+    v1 = var["variants"][1]["run"]
+    vprev1 = jrun(base + ["render", v1, "--preview"], capsys)
+    assert vprev1["cache_hits"] == 4
+    # batch render two runs with parallel workers
+    batch = jrun(base + ["batch", "render", v0, v1, "--preview", "--workers", "2"], capsys)
+    assert len(batch["results"]) == 2 and all(r["ok"] for r in batch["results"])
+    assert all(Path(r["out"]).exists() for r in batch["results"])
 
     # ledger list + export
     rows = jrun(base + ["ledger", "list"], capsys)
@@ -164,6 +178,42 @@ def test_repair_mid_word_cut(sample, tmp_path, capsys):
     assert new_edit["segments"][0]["start"] <= 1.4
     qa2 = jrun(base + ["qa", run_id], capsys)
     assert qa2["status"] == "pass"
+
+
+def test_batch_index_and_music_ducking(sample, tmp_path, capsys):
+    import math
+    import struct
+    import wave
+
+    home = tmp_path / "home"
+    base = ["--home", home, "--json"]
+    bi = jrun(base + ["batch", "index", sample / "sample.mp4"], capsys)
+    assert bi["results"][0]["ok"] is True
+    sid = bi["results"][0]["source"]
+    jrun(base + ["index", sid, "--transcript", sample / "sample.words.json", "--no-faces", "--no-scenes"], capsys)
+    created = jrun(base + ["new", sid, "--name", "music-test", "--idea", "music ducking test"], capsys)
+    run_id = created["run"]
+    mpath = home / "runs" / run_id / "music.wav"
+    sr = 44100
+    with wave.open(str(mpath), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes(b"".join(struct.pack("<h", int(0.2 * 32767 * math.sin(2 * math.pi * 220 * i / sr))) for i in range(sr * 12)))
+    edit = {
+        "version": 1, "source": sid, "title": "music ducking", "idea": "music ducking test",
+        "captions": {"enabled": True, "preset": "top"},
+        "music": {"file": "music.wav", "gain_db": -24, "duck": True},
+        "segments": [{"unit": "u001", "role": "hook"}, {"unit": "u003", "role": "payoff"}],
+    }
+    (home / "runs" / run_id / "edit.json").write_text(json.dumps(edit), encoding="utf-8")
+    info = jrun(base + ["render", run_id, "--preview"], capsys)
+    assert info["beats"] == 2
+    qa = jrun(base + ["qa", run_id], capsys)
+    assert qa["status"] == "pass", qa
+    filt = (home / "runs" / run_id / "filter.txt").read_text(encoding="utf-8")
+    assert filt.count("sidechaincompress") == 1
+    assert "-stream_loop" in json.loads((home / "runs" / run_id / "filter.inputs.json").read_text(encoding="utf-8"))
 
 
 def test_check_reports_errors_without_rendering(sample, tmp_path, capsys):

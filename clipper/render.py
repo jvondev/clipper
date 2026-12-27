@@ -1,11 +1,14 @@
-"""FFmpeg render: resolve edit.json, build captions + filtergraph, render the mp4.
+"""FFmpeg render: resolve edit.json, render or reuse cached beat masters, then assemble.
 
-Low-RAM design: one ffmpeg process, per-segment fast seeks (-ss/-t inputs), single
-filter_complex script, thread caps, no frame data in Python memory.
+Two steps so variants are cheap:
+1. Beat master per segment (crop, scale, speed, fades) cached in cache/beats/<key>.mp4.
+2. Assembly: concat beats, burn captions, mix SFX + music (ducking), loudness master.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import shutil
 import time
@@ -19,6 +22,8 @@ from .sfx import ensure_sfx
 from .transcript import load_units
 from .util import clamp, now_iso, package_data, read_json, write_json
 from .util import sfx_dir as home_sfx_dir
+
+BEAT_VERSION = 1
 
 
 def crop_fractions(crop: dict, src_w: int, src_h: int, out_w: int, out_h: int, faces, src_start: float, src_end: float) -> tuple[float, float]:
@@ -64,64 +69,92 @@ def _even(n: float) -> int:
     return v - (v % 2)
 
 
-def build_filter(resolved: dict, *, source_path, source_has_audio: bool, faces, captions_ass: str | None, sfx_paths: dict, src_w: int, src_h: int, out_w: int, out_h: int, out_fps: int) -> dict:
-    """Return {"inputs": [...ffmpeg input args...], "filter": "<filter_complex text>"}."""
-    segs = resolved["segments"]
-    inputs: list[str] = []
-    chains: list[str] = []
-    idx = 0
-    seg_in: list[int] = []
-    for s in segs:
-        src_dur = s["src_end"] - s["src_start"]
-        inputs += ["-ss", f"{s['src_start']:.3f}", "-t", f"{src_dur:.3f}", "-i", str(source_path)]
-        seg_in.append(idx)
-        idx += 1
+def beat_key(source_sha: str, seg: dict, fx: float, fy: float, out_w: int, out_h: int, out_fps: int, fade_ms: float) -> str:
+    """Content address for one beat master. Any change in crop/speed/size/fades/fades -> new key."""
+    payload = {
+        "v": BEAT_VERSION,
+        "sha": source_sha,
+        "start": seg["src_start"],
+        "end": seg["src_end"],
+        "speed": seg["speed"],
+        "fx": round(fx, 4),
+        "fy": round(fy, 4),
+        "zoom": float(seg["crop"].get("zoom", 1.0)),
+        "mode": seg["crop"].get("mode", "auto"),
+        "w": out_w,
+        "h": out_h,
+        "fps": out_fps,
+        "fade_ms": fade_ms,
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:24]
 
-    silent_in: list[int] = []
-    if not source_has_audio:
-        for s in segs:
-            out_dur = s["t_end"] - s["t_start"]
-            inputs += ["-f", "lavfi", "-t", f"{out_dur:.3f}", "-i", "anullsrc=r=48000:cl=stereo"]
-            silent_in.append(idx)
-            idx += 1
 
-    fade_s = float(resolved["audio"]["fade_ms"]) / 1000.0
-    vlabels, alabels = [], []
-    for i, s in enumerate(segs):
-        src_dur = s["src_end"] - s["src_start"]
-        out_dur = s["t_end"] - s["t_start"]
-        speed = float(s["speed"])
-        fx, fy = crop_fractions(s["crop"], src_w, src_h, out_w, out_h, faces, s["src_start"], s["src_end"])
-        zoom = float(s["crop"].get("zoom", 1.0))
-        wz, hz = _even(out_w * zoom), _even(out_h * zoom)
-        vchain = (
-            f"[{seg_in[i]}:v]trim=start=0:end={src_dur:.3f},setpts=(PTS-STARTPTS)/{speed:.4f},fps={out_fps},"
-            f"scale={wz}:{hz}:force_original_aspect_ratio=increase:flags=lanczos,"
-            f"crop={wz}:{hz}:(iw-{wz})*{fx:.4f}:(ih-{hz})*{fy:.4f}"
+def build_beat_filter(src_dur: float, out_dur: float, speed: float, fx: float, fy: float, zoom: float, out_w: int, out_h: int, out_fps: int, fade_s: float, has_audio: bool) -> str:
+    """Filter graph for one beat master: video crop/scale/speed + audio tempo/fades."""
+    wz, hz = _even(out_w * zoom), _even(out_h * zoom)
+    vchain = (
+        f"[0:v]trim=start=0:end={src_dur:.3f},setpts=(PTS-STARTPTS)/{speed:.4f},fps={out_fps},"
+        f"scale={wz}:{hz}:force_original_aspect_ratio=increase:flags=lanczos,"
+        f"crop={wz}:{hz}:(iw-{wz})*{fx:.4f}:(ih-{hz})*{fy:.4f}"
+    )
+    if (wz, hz) != (out_w, out_h):
+        vchain += f",scale={out_w}:{out_h}:flags=lanczos"
+    vchain += ",setsar=1,format=yuv420p[v]"
+    if has_audio:
+        achain = (
+            f"[0:a]atrim=start=0:end={src_dur:.3f},asetpts=PTS-STARTPTS,atempo={speed:.4f},"
+            "aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
         )
-        if (wz, hz) != (out_w, out_h):
-            vchain += f",scale={out_w}:{out_h}:flags=lanczos"
-        vchain += ",setsar=1,format=yuv420p"
-        vlab = f"v{i}"
-        chains.append(f"{vchain}[{vlab}]")
-        vlabels.append(vlab)
-
-        alab = f"a{i}"
-        alabels.append(alab)
-        if source_has_audio:
-            achain = (
-                f"[{seg_in[i]}:a]atrim=start=0:end={src_dur:.3f},asetpts=PTS-STARTPTS,atempo={speed:.4f},"
-                "aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
-            )
-        else:
-            achain = f"[{silent_in[i]}:a]anull"
         fade = min(fade_s, out_dur / 4.0)
         if fade > 0.001:
             achain += f",afade=t=in:st=0:d={fade:.3f},afade=t=out:st={max(0.0, out_dur - fade):.3f}:d={fade:.3f}"
-        chains.append(f"{achain}[{alab}]")
+        achain += "[a]"
+    else:
+        achain = "[1:a]anull[a]"
+    return ";\n".join([vchain, achain])
 
-    concat_in = "".join(f"[{v}][{a}]" for v, a in zip(vlabels, alabels, strict=True))
-    chains.append(f"{concat_in}concat=n={len(segs)}:v=1:a=1[vcat][acat]")
+
+def _render_beat(source_path, src_start: float, src_dur: float, out_dur: float, speed: float, fx: float, fy: float, zoom: float, out_w: int, out_h: int, out_fps: int, fade_s: float, has_audio: bool, beat_path: Path, threads: int) -> None:
+    beat_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = beat_path.with_suffix(".tmp.mp4")
+    filt = build_beat_filter(src_dur, out_dur, speed, fx, fy, zoom, out_w, out_h, out_fps, fade_s, has_audio)
+    cmd = [
+        find_tool("ffmpeg"), "-hide_banner", "-nostdin", "-y", "-loglevel", "error",
+        "-ss", f"{src_start:.3f}", "-t", f"{src_dur:.3f}", "-i", str(source_path),
+    ]
+    if not has_audio:
+        cmd += ["-f", "lavfi", "-t", f"{out_dur:.3f}", "-i", "anullsrc=r=48000:cl=stereo"]
+    cmd += [
+        "-filter_complex", filt, "-map", "[v]", "-map", "[a]",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-pix_fmt", "yuv420p", "-r", str(out_fps),
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+        "-t", f"{out_dur:.3f}", "-threads", str(threads), "-filter_complex_threads", "1",
+        str(tmp),
+    ]
+    code, _out, err = run_capture(cmd, timeout=None)
+    if code != 0:
+        tail = "\n".join(err.strip().splitlines()[-20:])
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise FFmpegError("beat render failed", stderr=tail)
+    os.replace(tmp, beat_path)
+
+
+def build_assembly_filter(resolved: dict, beat_count: int, captions_ass: str | None, sfx_paths: dict) -> dict:
+    """Final assembly filter. Beats are inputs 0..beat_count-1; returns extra inputs + filter text."""
+    inputs: list[str] = []
+    chains: list[str] = []
+    idx = beat_count
+    for i in range(beat_count):
+        chains.append(f"[{i}:v]setpts=PTS-STARTPTS[v{i}]")
+        chains.append(f"[{i}:a]asetpts=PTS-STARTPTS[a{i}]")
+    if beat_count == 1:
+        chains.append("[v0]null[vcat]")
+        chains.append("[a0]null[acat]")
+    else:
+        chains.append("".join(f"[v{i}][a{i}]" for i in range(beat_count)) + f"concat=n={beat_count}:v=1:a=1[vcat][acat]")
 
     if captions_ass:
         chains.append(f"[vcat]ass=filename={captions_ass}:fontsdir=fonts[vout]")
@@ -132,8 +165,7 @@ def build_filter(resolved: dict, *, source_path, source_has_audio: bool, faces, 
 
     sfx_labels: list[str] = []
     for k, ev in enumerate(resolved.get("sfx_events", [])):
-        sp = sfx_paths[ev["name"]]
-        inputs += ["-i", str(sp)]
+        inputs += ["-i", str(sfx_paths[ev["name"]])]
         ms = int(round(max(0.0, float(ev["at"])) * 1000))
         lab = f"sx{k}"
         chains.append(
@@ -186,7 +218,7 @@ def build_filter(resolved: dict, *, source_path, source_has_audio: bool, faces, 
     return {"inputs": inputs, "filter": ";\n".join(chains)}
 
 
-def render_run(home, run_dir, *, preview: bool = False, out=None, threads: int | None = None, log=print) -> dict:
+def render_run(home, run_dir, *, preview: bool = False, out=None, threads: int | None = None, use_cache: bool = True, log=print) -> dict:
     """Render runs/<run>/edit.json to output.mp4 (or preview.mp4). Returns render info."""
     home = Path(home)
     run_dir = Path(run_dir)
@@ -203,7 +235,9 @@ def render_run(home, run_dir, *, preview: bool = False, out=None, threads: int |
     media = source.get("media") or {}
     src_w = int(media.get("width") or 1920)
     src_h = int(media.get("height") or 1080)
+    has_audio = bool(media.get("has_audio"))
     source_path = Path(source["path"])
+    source_sha = source.get("sha256") or source_id
 
     if resolved.get("music"):
         mf = Path(resolved["music"]["file"]).expanduser()
@@ -234,31 +268,46 @@ def render_run(home, run_dir, *, preview: bool = False, out=None, threads: int |
         cap_stats = build_ass(resolved, resolved["captions"]["preset"], run_dir / captions_ass, canvas_w=out_w, canvas_h=out_h)
 
     sfx_map = ensure_sfx(home_sfx_dir(home))
-    built = build_filter(
-        resolved,
-        source_path=source_path,
-        source_has_audio=bool(media.get("has_audio")),
-        faces=faces,
-        captions_ass=captions_ass,
-        sfx_paths=sfx_map,
-        src_w=src_w,
-        src_h=src_h,
-        out_w=out_w,
-        out_h=out_h,
-        out_fps=out_fps,
-    )
+    threads_n = int(threads or os.environ.get("CLIPPER_THREADS", "2"))
+    fade_ms = float(resolved["audio"]["fade_ms"])
+    fade_s = fade_ms / 1000.0
+    cache_dir = Path(home) / "cache" / "beats"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    beat_paths: list[Path] = []
+    hits = 0
+    misses = 0
+    for seg in resolved["segments"]:
+        fx, fy = crop_fractions(seg["crop"], src_w, src_h, out_w, out_h, faces, seg["src_start"], seg["src_end"])
+        key = beat_key(source_sha, seg, fx, fy, out_w, out_h, out_fps, fade_ms)
+        bp = cache_dir / f"{key}.mp4"
+        if use_cache and bp.exists() and bp.stat().st_size > 2000:
+            hits += 1
+        else:
+            misses += 1
+            _render_beat(
+                source_path, seg["src_start"], seg["src_end"] - seg["src_start"], seg["t_end"] - seg["t_start"],
+                seg["speed"], fx, fy, float(seg["crop"].get("zoom", 1.0)),
+                out_w, out_h, out_fps, fade_s, has_audio, bp, threads_n,
+            )
+        beat_paths.append(bp)
+
+    built = build_assembly_filter(resolved, len(beat_paths), captions_ass, sfx_map)
     filter_path = run_dir / "filter.txt"
     filter_path.write_text(built["filter"], encoding="utf-8")
     write_json(run_dir / "filter.inputs.json", built["inputs"])
+
+    beat_inputs: list[str] = []
+    for bp in beat_paths:
+        beat_inputs += ["-i", str(bp)]
 
     out_path = Path(out) if out else (run_dir / ("preview.mp4" if preview else "output.mp4"))
     if not out_path.is_absolute():
         out_path = (run_dir / out_path).resolve()
 
-    threads_n = int(threads or os.environ.get("CLIPPER_THREADS", "2"))
     cmd = [
         find_tool("ffmpeg"), "-hide_banner", "-nostdin", "-y", "-loglevel", "error",
-        *built["inputs"],
+        *beat_inputs, *built["inputs"],
         "-/filter_complex", str(filter_path),
         "-map", "[vout]", "-map", "[aout]",
         "-c:v", "libx264", "-preset", vpreset, "-crf", vcrf, "-pix_fmt", "yuv420p", "-r", str(out_fps),
@@ -269,7 +318,7 @@ def render_run(home, run_dir, *, preview: bool = False, out=None, threads: int |
         "-metadata", f"title={resolved.get('title') or 'clip'}",
         str(out_path),
     ]
-    log(f"[render] {len(resolved['segments'])} segments, {resolved['total']:.1f}s, {out_w}x{out_h}@{out_fps}fps, mode={'preview' if preview else 'final'}")
+    log(f"[render] {len(resolved['segments'])} segments ({hits} cached, {misses} new), {resolved['total']:.1f}s, {out_w}x{out_h}@{out_fps}fps, mode={'preview' if preview else 'final'}")
     t0 = time.time()
     code, _o, err = run_capture(cmd, cwd=run_dir)
     elapsed = round(time.time() - t0, 2)
@@ -289,9 +338,12 @@ def render_run(home, run_dir, *, preview: bool = False, out=None, threads: int |
         "fps": out_fps,
         "total": resolved["total"],
         "segments": len(resolved["segments"]),
+        "beats": len(beat_paths),
+        "cache_hits": hits,
+        "cache_misses": misses,
         "sfx_events": len(resolved.get("sfx_events", [])),
         "captions": cap_stats,
     }
     write_json(run_dir / "render.json", info)
-    log(f"[render] done in {elapsed}s -> {out_path}")
+    log(f"[render] done in {elapsed}s ({hits}/{len(beat_paths)} beats cached) -> {out_path}")
     return info

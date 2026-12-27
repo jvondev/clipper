@@ -24,6 +24,17 @@ clipper brief <src>                             # 4. read units + hook suggestio
 clipper new <src> --name <slug> --idea "..."    # 5. -> r-YYYYMMDD-slug, writes edit.json + brief.md
 ```
 
+### MCP alternative
+
+If your client speaks MCP, run `clipper mcp` (stdio). The same commands are exposed as tools: `clipper_doctor`, `clipper_ingest`, `clipper_index`, `clipper_brief`, `clipper_new`, `clipper_check`, `clipper_render`, `clipper_qa`, `clipper_repair`, `clipper_variants`, `clipper_score`, `clipper_ledger_list`, `clipper_ledger_check_idea`, `clipper_batch_render`. Results are JSON text; `isError` is true when the CLI exits non-zero.
+
+### Batch
+
+```bash
+clipper batch index ep01.mp4 ep02.mp4 --asr --model base     # ingest+index several sources
+clipper batch render <run1> <run2> --workers 2               # render runs in parallel
+```
+
 6. Open `.clipper/runs/<run>/edit.json` (and `.clipper/sources/<src>/transcript.md` if `brief.md` is not enough). Fill `segments`:
 
 ```json
@@ -40,7 +51,7 @@ clipper new <src> --name <slug> --idea "..."    # 5. -> r-YYYYMMDD-slug, writes 
 ```bash
 clipper check <run>              # must print VALID; fix errors, read warnings
 clipper render <run> --preview   # fast half-size check (optional)
-clipper render <run>             # final 1080x1920 output.mp4
+clipper render <run>             # final 1080x1920 output.mp4 (reports cached beats)
 clipper qa <run>                 # exit 0 only when status=pass
 clipper repair <run>             # only if qa failed: auto-fix, re-render, re-check
 ```

@@ -25,9 +25,11 @@ ingest -> index -> brief -> new/edit.json -> check -> render -> qa -> (repair) -
 | qa | `clipper qa <run>` | 10 deterministic checks; writes `qa.json`; exit code 1 on fail |
 | repair | `clipper repair <run>` | Snaps mid-word cuts, trims dead air, fixes crop/loudness, re-renders and re-checks (max 2 attempts) |
 | variants | `clipper variants <run> --hooks u012,u015` | Creates variant runs with different opening hook units |
+| batch | `clipper batch index <files...>` / `clipper batch render <runs...> --workers 2` | Index several sources in one call; render several runs in parallel worker threads (1-4) |
+| mcp | `clipper mcp` | MCP stdio server: 14 tools (`clipper_doctor`, `clipper_ingest`, `clipper_index`, `clipper_brief`, `clipper_new`, `clipper_check`, `clipper_render`, `clipper_qa`, `clipper_repair`, `clipper_variants`, `clipper_score`, `clipper_ledger_list`, `clipper_ledger_check_idea`, `clipper_batch_render`) for MCP clients |
 | ledger | `clipper ledger list|show|check|stats|export` | Track processed sources, runs, ideas, posts, metrics; duplicate-idea lookup |
-| pull | `clipper pull youtube|retention|csv` | Pull views/likes/comments (YouTube Data API), retention curve (YouTube Analytics API), or import a CSV |
-| learn | `clipper learn report|fit`, `clipper score <run>` | Aggregate metrics by edit feature; fit shrunk weights to `scorer.json`; score edits |
+| pull | `clipper pull auth|youtube|retention|csv` | Google device-flow login (saved token + auto refresh), views/likes (YouTube Data API), retention curve (YouTube Analytics API), or CSV import |
+| learn | `clipper learn report|fit`, `clipper score <run>` | Aggregate metrics by edit feature (plus retention summary when available); fit shrunk weights to `scorer.json`; score edits |
 
 ## Requirements
 
@@ -114,10 +116,11 @@ Each render is checked (results in `qa.json`):
 
 ## Low-RAM notes
 
-- FFmpeg runs once per render with per-segment fast seeks (`-ss/-t` inputs) and a single filter script (`-/filter_complex filter.txt`).
-- Threads default to 2 (`--threads N` or `CLIPPER_THREADS`). `-filter_complex_threads 1`.
+- Each render is two FFmpeg steps: (1) one **beat master** per segment (crop, scale, speed, fades) cached in `cache/beats/<hash>.mp4`, content-addressed by source hash + range + crop + speed + output size/fps + fades; (2) a single **assembly** pass: concat beats, burn captions, mix SFX + music (sidechain ducking), loudness master. Variants and previews reuse unchanged beats (`cache_hits` in `render.json`).
+- Threads default to 2 (`--threads N` or `CLIPPER_THREADS`). `-filter_complex_threads 1`. `batch render --workers 2` runs two renders in parallel threads on capable machines.
 - Audio analysis is streamed as mono 16 kHz s16le in 0.1 s frames; ASR runs in the optional faster-whisper process; face scan samples frames (0.5 fps) and works on 640 px copies.
-- `--preview` renders at half resolution with `ultrafast`/CRF 30 for fast checks; final defaults to `veryfast`/CRF 20 (`CLIPPER_VPRESET`, `CLIPPER_VCRF` override).
+- `--preview` renders at half resolution with `ultrafast`/CRF 30 for fast checks; final defaults to `veryfast`/CRF 20 (`CLIPPER_VPRESET`, `CLIPPER_VCRF` override). `render --no-cache` ignores existing beat masters.
+- Measured on the 6-core / 8 GB laptop: 9.8 s clip → fresh final 5.3 s, cached re-render 5.3 s (assembly dominates), cached variant preview 1.3 s.
 
 ## Ledger
 
@@ -130,9 +133,14 @@ Each render is checked (results in `qa.json`):
 ## Pull and learn
 
 - `pull youtube --run RUN --url ...` needs `YOUTUBE_API_KEY` (YouTube Data API v3).
-- `pull retention --run RUN --video-id ID` needs `YOUTUBE_OAUTH_TOKEN` with YouTube Analytics read scope for your own channel (returns `audienceWatchRatio` + `relativeRetentionPerformance` by `elapsedVideoTimeRatio`).
+- `pull auth --client-id ID --client-secret SECRET` runs the Google OAuth **device flow** (OAuth client type "TVs and Limited Input devices"): prints a URL + code, polls until approved, saves `.clipper/youtube_token.json` (access + refresh token, client id/secret). `pull retention` uses that token automatically, refreshing it when expired; `YOUTUBE_OAUTH_TOKEN` env still works and takes precedence.
+- `pull retention --run RUN --video-id ID` returns `audienceWatchRatio` + `relativeRetentionPerformance` by `elapsedVideoTimeRatio` for your own channel.
 - `pull csv --run RUN --file metrics.csv` accepts `platform,at_hours,views,likes,comments`.
-- `learn fit` computes empirical-Bayes shrunk log-view lifts per feature bucket and writes `scorer.json`; `clipper score` then reports predicted views (falls back to a transparent heuristic with no data).
+- `learn report` summarizes views and (when retention curves exist) retention average + 25/50/75% checkpoints per feature bucket; `learn fit` stores shrunk lift weights for log-views and retention into `scorer.json` (`retention_forecast` in `score`); without data it falls back to a transparent heuristic.
+
+## MCP server
+
+`clipper mcp` speaks MCP over stdio (one JSON-RPC 2.0 message per line): `initialize`, `tools/list`, `tools/call`, `ping`. Tool call results are the CLI's JSON output, `isError` is true when the command exits non-zero (e.g. QA fail). Tool list: `clipper_doctor`, `clipper_ingest`, `clipper_index`, `clipper_brief`, `clipper_new`, `clipper_check`, `clipper_render`, `clipper_qa`, `clipper_repair`, `clipper_variants`, `clipper_score`, `clipper_ledger_list`, `clipper_ledger_check_idea`, `clipper_batch_render`.
 
 ## Layout
 
@@ -148,11 +156,12 @@ AGENTS.md           playbook for a coding agent working in this repo
 
 ## Known limits
 
-- No MCP server yet; the agent interface is the CLI + JSON (`--json` on every command) + `AGENTS.md`.
+- The YouTube pull paths (Data API and Analytics API) are covered by mocked tests; no live call was made yet because no API key / OAuth client was available. `pull auth` needs a Google Cloud OAuth client ("TVs and Limited Input devices").
 - Retention metrics exist only for a YouTube channel you own; TikTok/Instagram use view counts as proxy.
 - Downloading YouTube videos via yt-dlp breaks YouTube's ToS — use campaign-supplied footage or content you are allowed to use.
 - Captions support one active track; no manual timeline GUI.
-- `learn` is a simple group-mean model, not a trained sequence model; it needs real posted clips before it beats the heuristic.
+- `learn` is still a shrunk group-mean model over a few buckets (duration, segments, caption preset, hook role) — not a sequence model; it needs real posted clips before it beats the heuristic.
+- `batch render --workers` is capped at 4; each worker still uses `--threads 2`.
 
 ## License
 

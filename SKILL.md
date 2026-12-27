@@ -26,7 +26,10 @@ clipper render <run> [--preview]
 clipper qa <run>
 clipper repair <run>
 clipper variants <run> --hooks u012,u015
+clipper batch render <run1> <run2> --workers 2
 clipper ledger list | show <run> | check --idea "..." | stats | export
+clipper pull auth --client-id ID --client-secret SECRET   # once, for retention data
+clipper mcp                                               # MCP stdio server (optional)
 ```
 
 All commands accept `--json` for machine-readable output and `--home <dir>` to change the state directory.
