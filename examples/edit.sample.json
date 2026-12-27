@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "source": "src-replaceme00",
+  "title": "Skill beats money",
+  "idea": "you need a paid skill, not money, to start earning",
+  "format": "vertical",
+  "fps": 30,
+  "captions": {"enabled": true, "preset": "bold"},
+  "crop": {"mode": "auto", "zoom": 1.0},
+  "audio": {"target_lufs": -14.0, "true_peak": -1.0, "fade_ms": 30},
+  "music": null,
+  "segments": [
+    {"unit": "u001", "role": "hook", "sfx": [{"at": 0.0, "name": "whoosh", "gain_db": -10}]},
+    {"unit": "u002", "role": "premise", "sfx": [{"at": 0.0, "name": "click", "gain_db": -12}]},
+    {"unit": "u003", "role": "point", "sfx": [{"at": 0.0, "name": "pop", "gain_db": -10}]},
+    {"unit": "u004", "role": "payoff", "sfx": [{"at": 0.0, "name": "impact", "gain_db": -10}]}
+  ]
+}
