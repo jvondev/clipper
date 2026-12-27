@@ -6,6 +6,7 @@ Needs ffmpeg + ffprobe; skipped otherwise. Runs in-process through clipper.cli.m
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 
 from clipper import cli
@@ -126,10 +127,14 @@ def test_full_pipeline(sample, tmp_path, capsys):
     v1 = var["variants"][1]["run"]
     vprev1 = jrun(base + ["render", v1, "--preview"], capsys)
     assert vprev1["cache_hits"] == 4
-    # batch render two runs with parallel workers
+    # cold-cache batch render: two workers share beat segments (variants) -> must not race
+    shutil.rmtree(home / "cache" / "beats")
     batch = jrun(base + ["batch", "render", v0, v1, "--preview", "--workers", "2"], capsys)
-    assert len(batch["results"]) == 2 and all(r["ok"] for r in batch["results"])
+    assert len(batch["results"]) == 2 and all(r["ok"] for r in batch["results"]), batch
     assert all(Path(r["out"]).exists() for r in batch["results"])
+    # cache is intact afterwards: a re-render is all hits
+    after = jrun(base + ["render", v0, "--preview"], capsys)
+    assert after["cache_hits"] == 4 and after["cache_misses"] == 0
 
     # ledger list + export
     rows = jrun(base + ["ledger", "list"], capsys)

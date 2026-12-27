@@ -11,7 +11,9 @@ import hashlib
 import json
 import os
 import shutil
+import threading
 import time
+import uuid
 from pathlib import Path
 
 from .acquire import load_source
@@ -24,6 +26,19 @@ from .util import clamp, now_iso, package_data, read_json, write_json
 from .util import sfx_dir as home_sfx_dir
 
 BEAT_VERSION = 1
+
+# In-process locks keyed by beat cache key: two batch workers never encode the same beat twice.
+_BEAT_LOCKS: dict[str, threading.Lock] = {}
+_BEAT_LOCKS_GUARD = threading.Lock()
+
+
+def _beat_lock(key: str) -> threading.Lock:
+    with _BEAT_LOCKS_GUARD:
+        lock = _BEAT_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _BEAT_LOCKS[key] = lock
+        return lock
 
 
 def crop_fractions(crop: dict, src_w: int, src_h: int, out_w: int, out_h: int, faces, src_start: float, src_end: float) -> tuple[float, float]:
@@ -116,7 +131,8 @@ def build_beat_filter(src_dur: float, out_dur: float, speed: float, fx: float, f
 
 def _render_beat(source_path, src_start: float, src_dur: float, out_dur: float, speed: float, fx: float, fy: float, zoom: float, out_w: int, out_h: int, out_fps: int, fade_s: float, has_audio: bool, beat_path: Path, threads: int) -> None:
     beat_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = beat_path.with_suffix(".tmp.mp4")
+    # Unique per call: concurrent workers (threads or separate processes) never share a temp file.
+    tmp = beat_path.with_name(f"{beat_path.stem}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp.mp4")
     filt = build_beat_filter(src_dur, out_dur, speed, fx, fy, zoom, out_w, out_h, out_fps, fade_s, has_audio)
     cmd = [
         find_tool("ffmpeg"), "-hide_banner", "-nostdin", "-y", "-loglevel", "error",
@@ -139,7 +155,17 @@ def _render_beat(source_path, src_start: float, src_dur: float, out_dur: float, 
         except OSError:
             pass
         raise FFmpegError("beat render failed", stderr=tail)
-    os.replace(tmp, beat_path)
+    try:
+        os.replace(tmp, beat_path)
+    except OSError:
+        # Another worker (possibly another process) may have produced the same beat first.
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if beat_path.exists() and beat_path.stat().st_size > 2000:
+            return
+        raise
 
 
 def build_assembly_filter(resolved: dict, beat_count: int, captions_ass: str | None, sfx_paths: dict) -> dict:
@@ -281,15 +307,16 @@ def render_run(home, run_dir, *, preview: bool = False, out=None, threads: int |
         fx, fy = crop_fractions(seg["crop"], src_w, src_h, out_w, out_h, faces, seg["src_start"], seg["src_end"])
         key = beat_key(source_sha, seg, fx, fy, out_w, out_h, out_fps, fade_ms)
         bp = cache_dir / f"{key}.mp4"
-        if use_cache and bp.exists() and bp.stat().st_size > 2000:
-            hits += 1
-        else:
-            misses += 1
-            _render_beat(
-                source_path, seg["src_start"], seg["src_end"] - seg["src_start"], seg["t_end"] - seg["t_start"],
-                seg["speed"], fx, fy, float(seg["crop"].get("zoom", 1.0)),
-                out_w, out_h, out_fps, fade_s, has_audio, bp, threads_n,
-            )
+        with _beat_lock(key):
+            if use_cache and bp.exists() and bp.stat().st_size > 2000:
+                hits += 1
+            else:
+                misses += 1
+                _render_beat(
+                    source_path, seg["src_start"], seg["src_end"] - seg["src_start"], seg["t_end"] - seg["t_start"],
+                    seg["speed"], fx, fy, float(seg["crop"].get("zoom", 1.0)),
+                    out_w, out_h, out_fps, fade_s, has_audio, bp, threads_n,
+                )
         beat_paths.append(bp)
 
     built = build_assembly_filter(resolved, len(beat_paths), captions_ass, sfx_map)
