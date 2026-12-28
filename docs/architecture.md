@@ -89,3 +89,22 @@ SQLite with WAL-free simple schema; one connection per call. `ideas.norm` stores
 - **Determinism**: same `edit.json` + same source -> same output (procedural SFX with fixed seeds, fixed fonts, fixed presets).
 - **Safety**: sources are never modified; edits never delete files; the only writes are under the state home.
 - **Offline**: every step works without network except `ingest <url>`, `pull ...` (YouTube APIs) and the optional ASR model download on first use.
+
+## v0.2: beat cache, batch, MCP, OAuth
+
+**Render v2** (supersedes the single-pass graph above):
+
+1. `beat_key = sha256(source_sha, src_start, src_end, speed, fx, fy, zoom, mode, out_w, out_h, out_fps, fade_ms)[:24]`.
+2. If `cache/beats/<key>.mp4` is missing (or `--no-cache`), render the beat master with `-ss/-t` fast seek, `trim/setpts/fps/scale/crop/setsar`, `atrim/atempo/afade`, `libx264 veryfast CRF 16` + `aac 192k`, written atomically (`*.tmp.mp4` → rename).
+3. Assembly input = the beat masters (inputs `0..N-1`) + SFX wavs + optional looped music; filter: `setpts` per beat → `concat=n=N` → `ass` captions → SFX `adelay`/`amix` → music `sidechaincompress` duck → `loudnorm` → `alimiter`; encode final at the requested preset/CRF.
+4. Preview dims/fps are part of the key, so previews and finals keep separate beat caches.
+
+Measured (9.8 s clip, 6-core laptop): fresh final 5.3 s, cached final 5.3 s (assembly encodes once), cached variant preview 1.3 s. Beat cache removes beat work for variants and previews; the final encode remains.
+
+**batch**: `batch index` loops ingest+index with per-target try/except; `batch render` uses `ThreadPoolExecutor(max_workers=1..4)` where each worker runs its own ffmpeg process (`--threads`, default 2).
+
+**MCP** (`clipper/mcp.py`): newline-delimited JSON-RPC on stdin/stdout. `tools/call` maps tool args → clipper CLI argv (with `--home ... --json`), runs `cli.main` in-process with stdout captured, returns the parsed JSON as a single text content block; `isError = rc != 0`. Notifications get no reply; unknown methods return JSON-RPC error -32601.
+
+**OAuth** (`pull.py`): device authorization grant — `POST https://oauth2.googleapis.com/device/code` (scope `yt-analytics.readonly youtube.readonly`), poll `POST https://oauth2.googleapis.com/token` handling `authorization_pending` / `slow_down` / `access_denied` / timeout; token file stores access token, refresh token, client id/secret, expiry (`.clipper/youtube_token.json`, gitignored). `load_valid_token` prefers `$YOUTUBE_OAUTH_TOKEN`, else the file, refreshing with `grant_type=refresh_token` when within 60 s of expiry.
+
+**Retention learning** (`learn.py`): `summarize_retention` reduces a curve to `avg`, `at_25`, `at_50`, `at_75`; `learn report` adds `retention_n`, per-row retention summaries and per-bucket `mean_retention`; `learn fit` stores a `retention` block (`global_mean`, per-bucket `lift` via the same empirical-Bayes shrink with k=2); `score` reports `retention_forecast` when fitted.

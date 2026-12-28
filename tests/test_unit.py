@@ -10,9 +10,17 @@ from clipper import ledger
 from clipper.brief import format_brief, hook_candidates
 from clipper.captions import build_ass, chunk_words
 from clipper.edit import EditError, default_edit, find_mid_word_cuts, resolve
-from clipper.learn import fit, score_features
-from clipper.pull import parse_youtube_id, pull_csv, pull_retention, pull_youtube
-from clipper.render import build_filter, crop_fractions
+from clipper.learn import fit, report, score_features, summarize_retention
+from clipper.pull import (
+    PullError,
+    load_valid_token,
+    parse_youtube_id,
+    pull_csv,
+    pull_retention,
+    pull_youtube,
+    youtube_auth,
+)
+from clipper.render import beat_key, build_assembly_filter, build_beat_filter, crop_fractions
 from clipper.sfx import ensure_sfx, list_sfx
 from clipper.transcript import synthesize_words
 from clipper.util import fmt_clock, idea_similarity, idea_tokens, parse_time, read_json, slugify, write_json
@@ -334,7 +342,7 @@ def test_pull_csv(tmp_path):
     assert [m["views"] for m in ms] == [5000, 9000]
 
 
-# ----------------------------------------------------------------------------- render filter (pure)
+# ----------------------------------------------------------------------------- render: beat cache + assembly
 
 
 def _resolved_for_filter():
@@ -348,34 +356,57 @@ def _resolved_for_filter():
     return res
 
 
-def test_build_filter_graph():
+def test_beat_key_changes_with_inputs():
+    seg = {"src_start": 1.0, "src_end": 4.0, "speed": 1.0, "crop": {"mode": "auto", "zoom": 1.0}}
+    k1 = beat_key("sha", seg, 0.5, 0.5, 1080, 1920, 30, 30.0)
+    k2 = beat_key("sha", dict(seg, speed=1.1), 0.5, 0.5, 1080, 1920, 30, 30.0)
+    k3 = beat_key("sha", seg, 0.5, 0.5, 540, 960, 24, 30.0)
+    k4 = beat_key("sha", seg, 0.5, 0.5, 1080, 1920, 30, 30.0)
+    assert len({k1, k2, k3}) == 3 and k1 == k4 and len(k1) == 24
+
+
+def test_build_beat_filter():
+    f = build_beat_filter(3.0, 3.0, 1.5, 0.4, 0.5, 1.2, 1080, 1920, 30, 0.03, True)
+    assert "setpts=(PTS-STARTPTS)/1.5000" in f
+    assert "scale=1296:2304:force_original_aspect_ratio=increase" in f
+    assert "crop=1296:2304:(iw-1296)*0.4000:(ih-2304)*0.5000" in f
+    assert "atempo=1.5000" in f and "afade=t=in:st=0:d=0.030" in f
+    assert "[v]" in f and f.rstrip().endswith("[a]")
+    f2 = build_beat_filter(3.0, 3.0, 1.0, 0.5, 0.5, 1.0, 1080, 1920, 30, 0.0, False)
+    assert "[1:a]anull[a]" in f2
+    assert "scale=1080:1920:force_original_aspect_ratio=increase" in f2
+
+
+def test_build_assembly_filter():
     res = _resolved_for_filter()
-    built = build_filter(res, source_path="src.mp4", source_has_audio=True, faces=[], captions_ass="captions.ass", sfx_paths={"whoosh": "w.wav", "pop": "p.wav", "impact": "i.wav", "riser": "r.wav", "ding": "d.wav", "click": "c.wav"}, src_w=1920, src_h=1080, out_w=1080, out_h=1920, out_fps=30)
+    sfx = {"whoosh": "w.wav", "pop": "p.wav", "impact": "i.wav", "riser": "r.wav", "ding": "d.wav", "click": "c.wav"}
+    built = build_assembly_filter(res, 2, "captions.ass", sfx)
     f = built["filter"]
-    assert "concat=n=2:v=1:a=1" in f
-    assert "ass=filename=captions.ass:fontsdir=fonts" in f
+    assert "concat=n=2:v=1:a=1[vcat][acat]" in f
+    assert "ass=filename=captions.ass:fontsdir=fonts[vout]" in f
     assert "sidechaincompress" in f
     assert "loudnorm=I=-14.0:TP=-1.0" in f
-    assert "atempo=1.5000" in f
     assert "adelay=0|0" in f
     assert "-stream_loop" in built["inputs"]
+    assert built["inputs"].count("-i") == 2  # 1 sfx input + 1 music input
+    res2 = _resolved_for_filter()
+    res2["music"] = None
+    res2["sfx_events"] = []
+    b2 = build_assembly_filter(res2, 1, None, sfx)
+    assert "[v0]null[vcat]" in b2["filter"] and "[vcat]null[vout]" in b2["filter"]
+    assert b2["inputs"] == []
+    assert "amix" not in b2["filter"]  # voice only
 
 
-def test_build_filter_input_count():
+def test_build_assembly_filter_duck_off():
     res = _resolved_for_filter()
-    built = build_filter(res, source_path="src.mp4", source_has_audio=True, faces=[], captions_ass=None, sfx_paths={"whoosh": "w.wav", "pop": "p.wav", "impact": "i.wav", "riser": "r.wav", "ding": "d.wav", "click": "c.wav"}, src_w=1920, src_h=1080, out_w=1080, out_h=1920, out_fps=30)
-    # 2 segment inputs + 1 sfx input + 1 music input = 4 "-i"
-    assert built["inputs"].count("-i") == 4
-    assert "[vcat]null[vout]" in built["filter"]
-
-
-def test_build_filter_no_audio_uses_silence():
-    res = _resolved_for_filter()
-    res["music"] = None
+    res["music"] = {"file": "music.mp3", "gain_db": -20.0, "duck": False}
     res["sfx_events"] = []
-    built = build_filter(res, source_path="src.mp4", source_has_audio=False, faces=[], captions_ass=None, sfx_paths={}, src_w=1920, src_h=1080, out_w=1080, out_h=1920, out_fps=30)
-    assert "anullsrc" in " ".join(built["inputs"])
-    assert "[aout]" in built["filter"]
+    built = build_assembly_filter(res, 2, None, {})
+    f = built["filter"]
+    assert "sidechaincompress" not in f
+    assert "amix=inputs=2:normalize=0:duration=first[mix]" in f
+    assert "adelay" not in f
 
 
 def test_crop_fractions_face_centering():
@@ -384,3 +415,98 @@ def test_crop_fractions_face_centering():
     assert 0.0 <= fx < 0.5 and fy == 0.5
     assert crop_fractions({"mode": "custom", "x": 0.3, "y": 0.7}, 1920, 1080, 1080, 1920, faces, 1.0, 4.0) == (0.3, 0.7)
     assert crop_fractions({"mode": "center"}, 1920, 1080, 1080, 1920, faces, 1.0, 4.0) == (0.5, 0.5)
+
+
+# ----------------------------------------------------------------------------- pull: device flow + token store
+
+
+def test_youtube_auth_device_flow(tmp_path, monkeypatch):
+    h = tmp_path / "home"
+    h.mkdir()
+    calls = []
+
+    def fake_post(url, data, timeout=30):
+        calls.append((url, dict(data)))
+        if url.endswith("/device/code"):
+            return {"device_code": "dc", "user_code": "ABCD-EFGH", "verification_url": "https://example.test/device", "interval": 1, "expires_in": 60}
+        if len(calls) == 2:
+            return {"error": "authorization_pending"}
+        return {"access_token": "at-1", "refresh_token": "rt-1", "expires_in": 3600, "scope": "s"}
+
+    monkeypatch.setattr("clipper.pull._http_post_form", fake_post)
+    logs = []
+    res = youtube_auth(h, "cid", "csecret", sleep=lambda s: None, log=logs.append)
+    assert res["ok"] and res["has_refresh_token"] is True
+    assert any("ABCD-EFGH" in line for line in logs)
+    tok = read_json(h / "youtube_token.json")
+    assert tok["access_token"] == "at-1" and tok["refresh_token"] == "rt-1" and tok["client_id"] == "cid"
+    assert calls[-1][1]["grant_type"] == "urn:ietf:params:oauth:grant-type:device_code"
+    monkeypatch.delenv("YOUTUBE_OAUTH_TOKEN", raising=False)
+    assert load_valid_token(h) == "at-1"
+
+
+def test_youtube_auth_denied(tmp_path, monkeypatch):
+    h = tmp_path / "home"
+    h.mkdir()
+
+    def fake_post(url, data, timeout=30):
+        if url.endswith("/device/code"):
+            return {"device_code": "dc", "user_code": "X", "verification_url": "https://example.test/device", "interval": 1, "expires_in": 60}
+        return {"error": "access_denied"}
+
+    monkeypatch.setattr("clipper.pull._http_post_form", fake_post)
+    with pytest.raises(PullError):
+        youtube_auth(h, "cid", sleep=lambda s: None, log=lambda *a: None)
+
+
+def test_youtube_token_refresh(tmp_path, monkeypatch):
+    h = tmp_path / "home"
+    h.mkdir()
+    write_json(h / "youtube_token.json", {"access_token": "old", "refresh_token": "rt", "client_id": "cid", "client_secret": "sec", "expires_at": 1.0})
+    seen = {}
+
+    def fake_post(url, data, timeout=30):
+        seen.update(data)
+        return {"access_token": "new", "expires_in": 3600}
+
+    monkeypatch.setattr("clipper.pull._http_post_form", fake_post)
+    monkeypatch.delenv("YOUTUBE_OAUTH_TOKEN", raising=False)
+    assert load_valid_token(h) == "new"
+    assert seen["grant_type"] == "refresh_token" and seen["refresh_token"] == "rt"
+    assert read_json(h / "youtube_token.json")["access_token"] == "new"
+    monkeypatch.setenv("YOUTUBE_OAUTH_TOKEN", "envtok")
+    assert load_valid_token(h) == "envtok"
+
+
+def test_load_valid_token_missing(tmp_path, monkeypatch):
+    monkeypatch.delenv("YOUTUBE_OAUTH_TOKEN", raising=False)
+    assert load_valid_token(tmp_path / "nohome") is None
+
+
+# ----------------------------------------------------------------------------- learn: retention
+
+
+def test_summarize_retention():
+    s = summarize_retention([{"elapsed": 0.0, "watch_ratio": 1.0}, {"elapsed": 0.5, "watch_ratio": 0.6}, {"elapsed": 1.0, "watch_ratio": 0.4}])
+    assert s["at_50"] == 0.6
+    assert s["avg"] == pytest.approx(0.6667, abs=1e-3)
+    assert summarize_retention([]) is None
+
+
+def test_fit_with_retention(tmp_path):
+    h = tmp_path / "home"
+    (h / "runs" / "r-a").mkdir(parents=True)
+    ledger.init(h)
+    edit_a = {"version": 1, "source": "s", "idea": "a", "captions": {"enabled": True, "preset": "bold"},
+              "segments": [{"unit": "u1", "role": "hook", "start": 0, "end": 20}, {"unit": "u2", "role": "payoff", "start": 21, "end": 40}]}
+    write_json(h / "runs" / "r-a" / "edit.json", edit_a)
+    ledger.add_run(h, "r-a", "s", "a", "a", "idea a")
+    ledger.add_metric(h, "r-a", "youtube", at_hours=24, views=1500)
+    curve = [{"elapsed": 0.0, "watch_ratio": 1.0}, {"elapsed": 0.5, "watch_ratio": 0.6}, {"elapsed": 1.0, "watch_ratio": 0.4}]
+    ledger.add_metric(h, "r-a", "youtube_retention", retention=curve)
+    rep = report(h)
+    assert rep["retention_n"] == 1 and rep["rows"][0]["retention"]["at_50"] == 0.6
+    doc = fit(h)
+    assert doc["retention"]["n"] == 1 and doc["retention"]["global_mean"] == pytest.approx(0.6667, abs=1e-3)
+    sc = score_features(h, {"duration": 40, "duration_bucket": "mid_36_55s", "segments": 2, "segments_bucket": "two_three", "captions_preset": "bold", "has_hook_role": True, "sfx_events": 0})
+    assert "retention_forecast" in sc

@@ -24,6 +24,25 @@ clipper brief <src>                             # 4. read units + hook suggestio
 clipper new <src> --name <slug> --idea "..."    # 5. -> r-YYYYMMDD-slug, writes edit.json + brief.md
 ```
 
+### MCP alternative
+
+If your client speaks MCP, run `clipper mcp` (stdio). The same commands are exposed as tools: `clipper_doctor`, `clipper_ingest`, `clipper_index`, `clipper_brief`, `clipper_new`, `clipper_check`, `clipper_render`, `clipper_qa`, `clipper_repair`, `clipper_variants`, `clipper_score`, `clipper_ledger_list`, `clipper_ledger_check_idea`, `clipper_batch_render`. Results are JSON text; `isError` is true when the CLI exits non-zero.
+
+### Content Rewards MCP (project-scoped)
+
+This repo's `opencode.json` enables the remote `content-rewards` MCP (OAuth, signed in by the user via `/mcps`). Once connected, its tools let you read the user's Content Rewards campaigns, submissions and earnings, and (only if the user chose "Read and write") submit the user's own post to a campaign. Use the read tools to check campaign rules/budgets. Submit only when the user explicitly asks, only after `clipper qa` passed, and only for the exact output file + platform the user approved.
+
+### Campaign briefs (required)
+
+Before editing for a campaign, read `campaigns/<campaign>.md` — rules, required caption words, tags, mandatory beats and payout floors. The brief is the source of truth. The Content Rewards creator MCP does not expose brief text or resources yet (`get_campaign` / `list_campaign_resources` fail for a creator sign-in; `list_my_campaigns` returns terms only), so a joined campaign's brief is saved once into `campaigns/` from the brief link (Google Doc export / Dropbox `dl=1` both work without login). Check every clip against that file before posting.
+
+### Batch
+
+```bash
+clipper batch index ep01.mp4 ep02.mp4 --asr --model base     # ingest+index several sources
+clipper batch render <run1> <run2> --workers 2               # render runs in parallel
+```
+
 6. Open `.clipper/runs/<run>/edit.json` (and `.clipper/sources/<src>/transcript.md` if `brief.md` is not enough). Fill `segments`:
 
 ```json
@@ -40,7 +59,7 @@ clipper new <src> --name <slug> --idea "..."    # 5. -> r-YYYYMMDD-slug, writes 
 ```bash
 clipper check <run>              # must print VALID; fix errors, read warnings
 clipper render <run> --preview   # fast half-size check (optional)
-clipper render <run>             # final 1080x1920 output.mp4
+clipper render <run>             # final 1080x1920 output.mp4 (reports cached beats)
 clipper qa <run>                 # exit 0 only when status=pass
 clipper repair <run>             # only if qa failed: auto-fix, re-render, re-check
 ```

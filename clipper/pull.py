@@ -1,4 +1,4 @@
-"""Pull performance data into the ledger: YouTube stats/retention API, or a manual CSV."""
+"""Pull performance data into the ledger: YouTube stats/retention API, OAuth device flow, or CSV."""
 
 from __future__ import annotations
 
@@ -6,14 +6,20 @@ import csv
 import json
 import os
 import re
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from . import ledger
+from .util import read_json, write_json
 
 YT_ID_RE = re.compile(r"(?:v=|youtu\.be/|shorts/|embed/|live/)([A-Za-z0-9_-]{11})")
+DEVICE_CODE_URL = "https://oauth2.googleapis.com/device/code"
+TOKEN_URL = "https://oauth2.googleapis.com/token"
+YOUTUBE_SCOPES = "https://www.googleapis.com/auth/yt-analytics.readonly https://www.googleapis.com/auth/youtube.readonly"
 
 
 class PullError(RuntimeError):
@@ -28,9 +34,123 @@ def parse_youtube_id(url: str) -> str | None:
 
 
 def _http_get_json(url: str, headers: dict | None = None, timeout: int = 30) -> dict:
-    req = urllib.request.Request(url, headers={"User-Agent": "clipper/0.1", **(headers or {})})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    req = urllib.request.Request(url, headers={"User-Agent": "clipper/0.2", **(headers or {})})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8")[:300]
+        except Exception:
+            pass
+        raise PullError(f"HTTP {exc.code} from {url.split('?')[0]} {detail}".strip()) from exc
+    except urllib.error.URLError as exc:
+        raise PullError(f"network error: {exc.reason}") from exc
+
+
+def _http_post_form(url: str, data: dict, timeout: int = 30) -> dict:
+    """POST application/x-www-form-urlencoded; returns parsed JSON even on HTTP errors."""
+    body = urllib.parse.urlencode({k: v for k, v in data.items() if v is not None}).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers={"User-Agent": "clipper/0.2", "Content-Type": "application/x-www-form-urlencoded"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        try:
+            return json.loads(exc.read().decode("utf-8"))
+        except Exception as exc2:
+            raise PullError(f"HTTP {exc.code} from {url}") from exc2
+    except urllib.error.URLError as exc:
+        raise PullError(f"network error: {exc.reason}") from exc
+
+
+def token_path(home) -> Path:
+    return Path(home) / "youtube_token.json"
+
+
+def save_token(home, tok: dict, client_id: str | None = None, client_secret: str | None = None) -> dict:
+    doc = {
+        "access_token": tok["access_token"],
+        "refresh_token": tok.get("refresh_token"),
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "expires_at": time.time() + float(tok.get("expires_in", 3600)),
+        "scope": tok.get("scope"),
+        "saved_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    write_json(token_path(home), doc)
+    return doc
+
+
+def load_valid_token(home) -> str | None:
+    """Access token from $YOUTUBE_OAUTH_TOKEN, or the saved token file, refreshing it when expired."""
+    env = os.environ.get("YOUTUBE_OAUTH_TOKEN")
+    if env:
+        return env
+    p = token_path(home)
+    if not p.exists():
+        return None
+    try:
+        doc = read_json(p)
+    except Exception:
+        return None
+    if doc.get("access_token") and float(doc.get("expires_at") or 0) - 60 > time.time():
+        return doc["access_token"]
+    if doc.get("refresh_token") and doc.get("client_id"):
+        r = _http_post_form(
+            TOKEN_URL,
+            {
+                "client_id": doc["client_id"],
+                "client_secret": doc.get("client_secret"),
+                "refresh_token": doc["refresh_token"],
+                "grant_type": "refresh_token",
+            },
+        )
+        if "access_token" in r:
+            doc["access_token"] = r["access_token"]
+            doc["expires_at"] = time.time() + float(r.get("expires_in", 3600))
+            if r.get("refresh_token"):
+                doc["refresh_token"] = r["refresh_token"]
+            write_json(p, doc)
+            return doc["access_token"]
+        raise PullError("refreshing the YouTube token failed: " + str(r.get("error") or r)[:200])
+    return None
+
+
+def youtube_auth(home, client_id: str, client_secret: str | None = None, *, sleep=time.sleep, timeout_s: int = 900, log=print) -> dict:
+    """Google OAuth device flow for a 'TVs and Limited Input devices' client. Saves the token file."""
+    if not client_id:
+        raise PullError("client_id is required (Google Cloud OAuth client of type 'TVs and Limited Input devices')")
+    r = _http_post_form(DEVICE_CODE_URL, {"client_id": client_id, "scope": YOUTUBE_SCOPES})
+    if "device_code" not in r:
+        raise PullError("device authorization failed: " + str(r.get("error_description") or r.get("error") or r)[:300])
+    url = r.get("verification_url") or r.get("verification_uri")
+    log(f"Open {url} and enter code: {r['user_code']}")
+    interval = float(r.get("interval", 5))
+    deadline = time.time() + min(float(r.get("expires_in", 1800)), float(timeout_s))
+    while time.time() < deadline:
+        sleep(interval)
+        t = _http_post_form(
+            TOKEN_URL,
+            {
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "device_code": r["device_code"],
+                "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+            },
+        )
+        if "access_token" in t:
+            save_token(home, t, client_id=client_id, client_secret=client_secret)
+            return {"ok": True, "scope": t.get("scope"), "has_refresh_token": bool(t.get("refresh_token")), "token_file": str(token_path(home))}
+        err = t.get("error")
+        if err == "authorization_pending":
+            continue
+        if err == "slow_down":
+            interval += 5
+            continue
+        raise PullError("device authorization failed: " + str(err or t)[:300])
+    raise PullError("device authorization timed out")
 
 
 def hours_since_posted(home, run_id: str) -> float | None:
@@ -70,9 +190,11 @@ def pull_youtube(home, run_id: str, *, url: str | None = None, video_id: str | N
 
 
 def pull_retention(home, run_id: str, *, video_id: str, token: str | None = None, start_date: str | None = None, end_date: str | None = None) -> dict:
-    tok = token or os.environ.get("YOUTUBE_OAUTH_TOKEN")
+    tok = token or load_valid_token(home)
     if not tok:
-        raise PullError("YOUTUBE_OAUTH_TOKEN is not set. It needs the YouTube Analytics read scope for your own channel (OAuth playgroup).")
+        raise PullError(
+            "no YouTube OAuth token. Run `clipper pull auth --client-id <id> --client-secret <secret>` once, or set YOUTUBE_OAUTH_TOKEN."
+        )
     end = end_date or datetime.now(UTC).strftime("%Y-%m-%d")
     start = start_date or (datetime.now(UTC) - timedelta(days=90)).strftime("%Y-%m-%d")
     params = urllib.parse.urlencode(
