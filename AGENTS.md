@@ -28,6 +28,10 @@ clipper new <src> --name <slug> --idea "..."    # 5. -> r-YYYYMMDD-slug, writes 
 
 If your client speaks MCP, run `clipper mcp` (stdio). The same commands are exposed as tools: `clipper_doctor`, `clipper_ingest`, `clipper_index`, `clipper_brief`, `clipper_new`, `clipper_check`, `clipper_render`, `clipper_qa`, `clipper_repair`, `clipper_variants`, `clipper_score`, `clipper_ledger_list`, `clipper_ledger_check_idea`, `clipper_batch_render`. Results are JSON text; `isError` is true when the CLI exits non-zero.
 
+### Content Rewards MCP (project-scoped)
+
+This repo's `opencode.json` enables the remote `content-rewards` MCP (OAuth, signed in by the user via `/mcps`). Once connected, its tools let you read the user's Content Rewards campaigns, submissions and earnings, and (only if the user chose "Read and write") submit the user's own post to a campaign. Use the read tools to check campaign rules/budgets. Submit only when the user explicitly asks, only after `clipper qa` passed, and only for the exact output file + platform the user approved.
+
 ### Batch
 
 ```bash

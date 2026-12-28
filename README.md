@@ -130,6 +130,15 @@ Each render is checked (results in `qa.json`):
 - `clipper ledger check --idea "..."` → lists prior runs with similar ideas.
 - `clipper ledger list` / `show <run>` / `stats` / `export` (Markdown to `.clipper/ledger.md`).
 
+## Content Rewards MCP (project scope)
+
+`opencode.json` in this repo root registers Content Rewards' remote MCP server for sessions opened in this repo only (nothing is added to the global OpenCode config; no key or secret is stored here).
+
+- Server name `content-rewards` -> `https://mcp.contentrewards.com/mcp` (remote, OAuth; read-only endpoint alternative `https://mcp.contentrewards.com/mcp/readonly`).
+- First use: in OpenCode run `/mcps`, select `content-rewards`, sign in with your Content Rewards account and pick **Read only** or **Read and write** on the consent page. Until then its status is `needs_auth`.
+- Read + write lets the agent submit your own post to a campaign (`create_my_submission`) and read your campaigns/submissions/earnings. Read only hides all write tools.
+- Never let an agent submit before `clipper qa` passed and you approved posting. Docs: https://docs.contentrewards.com/api-reference/mcp
+
 ## Pull and learn
 
 - `pull youtube --run RUN --url ...` needs `YOUTUBE_API_KEY` (YouTube Data API v3).
