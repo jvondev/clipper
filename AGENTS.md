@@ -32,6 +32,10 @@ If your client speaks MCP, run `clipper mcp` (stdio). The same commands are expo
 
 This repo's `opencode.json` enables the remote `content-rewards` MCP (OAuth, signed in by the user via `/mcps`). Once connected, its tools let you read the user's Content Rewards campaigns, submissions and earnings, and (only if the user chose "Read and write") submit the user's own post to a campaign. Use the read tools to check campaign rules/budgets. Submit only when the user explicitly asks, only after `clipper qa` passed, and only for the exact output file + platform the user approved.
 
+### Campaign briefs (required)
+
+Before editing for a campaign, read `campaigns/<campaign>.md` — rules, required caption words, tags, mandatory beats and payout floors. The brief is the source of truth. The Content Rewards creator MCP does not expose brief text or resources yet (`get_campaign` / `list_campaign_resources` fail for a creator sign-in; `list_my_campaigns` returns terms only), so a joined campaign's brief is saved once into `campaigns/` from the brief link (Google Doc export / Dropbox `dl=1` both work without login). Check every clip against that file before posting.
+
 ### Batch
 
 ```bash
