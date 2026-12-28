@@ -17,7 +17,7 @@ from .index import run_index
 from .learn import fit as learn_fit
 from .learn import report as learn_report
 from .learn import score_edit
-from .pull import PullError, pull_csv, pull_retention, pull_youtube
+from .pull import PullError, pull_csv, pull_retention, pull_youtube, youtube_auth
 from .qa import run_qa
 from .render import render_run
 from .repair import repair_run
@@ -267,12 +267,12 @@ def cmd_check(args) -> int:
 def cmd_render(args) -> int:
     home = home_dir(args.home)
     run_id, run_dir = _run_dir(home, args.run)
-    info = render_run(home, run_dir, preview=args.preview, out=args.out, threads=args.threads, log=_quiet_log(args))
+    info = render_run(home, run_dir, preview=args.preview, out=args.out, threads=args.threads, use_cache=not getattr(args, "no_cache", False), log=_quiet_log(args))
     resolved = read_json(run_dir / "edit.resolved.json")
     meta = {"units": [s.get("unit") for s in resolved["segments"] if s.get("unit")], "roles": [s.get("role") for s in resolved["segments"]], "hook": resolved["segments"][0].get("unit"), "total": resolved["total"]}
     if ledger.get_run(home, run_id):
         ledger.update_run(home, run_id, status="rendered", output=info["out"], meta=meta)
-    text = f"rendered {run_id} ({info['mode']}): {info['width']}x{info['height']}@{info['fps']}fps, {info['total']:.1f}s, {info['seconds']}s wall, {info['size_bytes'] / 1e6:.1f} MB\n  out: {info['out']}\nnext: clipper qa {run_id}\n"
+    text = f"rendered {run_id} ({info['mode']}): {info['width']}x{info['height']}@{info['fps']}fps, {info['total']:.1f}s, {info['seconds']}s wall, {info['size_bytes'] / 1e6:.1f} MB, beats cached {info.get('cache_hits', 0)}/{info.get('beats', 0)}\n  out: {info['out']}\nnext: clipper qa {run_id}\n"
     _out(args, info, text)
     return 0
 
@@ -398,6 +398,10 @@ def cmd_mark(args) -> int:
 def cmd_pull(args) -> int:
     home = home_dir(args.home)
     sub = args.pull_cmd
+    if sub == "auth":
+        res = youtube_auth(home, args.client_id, args.client_secret, log=(lambda *a, **k: None) if _json_on(args) else print)
+        _out(args, res, f"YouTube OAuth token saved to {res['token_file']} (refresh token: {'yes' if res['has_refresh_token'] else 'no'})\n")
+        return 0
     if sub == "youtube":
         res = pull_youtube(home, args.run, url=args.url, video_id=args.video_id, api_key=args.api_key)
         text = f"pulled {res['run']}: {res['views']} views, {res['likes']} likes, {res['comments']} comments (at_hours={res['at_hours']})\n"
@@ -454,6 +458,67 @@ def cmd_sfx(args) -> int:
     lines = [f"{r['name']}: {r['path']}" for r in rows]
     _out(args, rows, "\n".join(lines) + "\n")
     return 0
+
+
+def cmd_batch(args) -> int:
+    home = home_dir(args.home)
+    sub = args.batch_cmd
+    if sub == "index":
+        results = []
+        for target in args.targets:
+            try:
+                rec = ingest(home, target)
+                sid = rec["id"]
+                ledger.upsert_source(home, rec)
+                summary = run_index(
+                    home, sid, asr=args.asr, model=args.model, language=args.language, transcript=None,
+                    faces=not args.no_faces, scenes=not args.no_scenes, log=lambda *a, **k: None,
+                )
+                ledger.upsert_source(home, load_source(home, sid), indexed=True, units=summary["units"])
+                results.append({"target": target, "ok": True, "source": sid, "units": summary["units"], "already": bool(rec.get("already"))})
+            except Exception as exc:  # collect per-target failures, keep going
+                results.append({"target": target, "ok": False, "error": f"{type(exc).__name__}: {exc}"[:400]})
+        ok = all(r["ok"] for r in results)
+        lines = [f"batch index: {sum(1 for r in results if r['ok'])}/{len(results)} ok"]
+        for r in results:
+            lines.append(f"  {'ok ' if r['ok'] else 'ERR'} {r['target']} -> " + (f"{r['source']} ({r['units']} units)" if r["ok"] else r["error"]))
+        _out(args, {"results": results}, "\n".join(lines) + "\n")
+        return 0 if ok else 1
+    if sub == "render":
+        from concurrent.futures import ThreadPoolExecutor
+
+        workers = max(1, min(int(args.workers or 1), 4))
+
+        def one(run_id: str) -> dict:
+            try:
+                _, rd = _run_dir(home, run_id)
+                info = render_run(home, rd, preview=args.preview, threads=args.threads, log=lambda *a, **k: None)
+                resolved = read_json(rd / "edit.resolved.json")
+                meta = {"units": [s.get("unit") for s in resolved["segments"] if s.get("unit")], "roles": [s.get("role") for s in resolved["segments"]], "hook": resolved["segments"][0].get("unit"), "total": resolved["total"]}
+                if ledger.get_run(home, run_id):
+                    ledger.update_run(home, run_id, status="rendered", output=info["out"], meta=meta)
+                return {"run": run_id, "ok": True, "out": info["out"], "seconds": info["seconds"], "cache_hits": info.get("cache_hits"), "beats": info.get("beats")}
+            except Exception as exc:
+                return {"run": run_id, "ok": False, "error": f"{type(exc).__name__}: {exc}"[:400]}
+
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            results = list(ex.map(one, args.runs))
+        ok = all(r["ok"] for r in results)
+        lines = [f"batch render: {sum(1 for r in results if r['ok'])}/{len(results)} ok (workers={workers})"]
+        for r in results:
+            if r["ok"]:
+                lines.append(f"  ok  {r['run']}: {r['seconds']}s, cache {r['cache_hits']}/{r['beats']} -> {r['out']}")
+            else:
+                lines.append(f"  ERR {r['run']}: {r['error']}")
+        _out(args, {"results": results, "workers": workers}, "\n".join(lines) + "\n")
+        return 0 if ok else 1
+    raise CliError("unknown batch subcommand")
+
+
+def cmd_mcp(args) -> int:
+    from .mcp import serve
+
+    return serve(home_dir(args.home))
 
 
 # --------------------------------------------------------------------------- parser
@@ -522,6 +587,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--preview", action="store_true", help="half-size fast preview")
     s.add_argument("--out", default=None)
     s.add_argument("--threads", type=int, default=None)
+    s.add_argument("--no-cache", action="store_true", help="ignore cached beat masters and re-render them")
     s.set_defaults(func=cmd_render)
 
     s = add("qa", help="run deterministic QA checks on the rendered clip")
@@ -588,6 +654,10 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--run", required=True)
     ps.add_argument("--file", required=True)
     ps.set_defaults(func=cmd_pull)
+    ps = psub.add_parser("auth", parents=[common])
+    ps.add_argument("--client-id", required=True)
+    ps.add_argument("--client-secret", default=None)
+    ps.set_defaults(func=cmd_pull)
 
     s = add("learn", help="report/fit on collected metrics")
     lsub2 = s.add_subparsers(dest="learn_cmd", required=True)
@@ -601,6 +671,26 @@ def build_parser() -> argparse.ArgumentParser:
     for name in ("list", "ensure"):
         ss = ssub.add_parser(name, parents=[common])
         ss.set_defaults(func=cmd_sfx)
+
+    s = add("mcp", help="run the MCP (Model Context Protocol) stdio server so agents can call clipper as tools")
+    s.set_defaults(func=cmd_mcp)
+
+    s = add("batch", help="process several sources/runs: batch index | batch render")
+    bsub = s.add_subparsers(dest="batch_cmd", required=True)
+    bs = bsub.add_parser("index", parents=[common])
+    bs.add_argument("targets", nargs="+")
+    bs.add_argument("--asr", action="store_true")
+    bs.add_argument("--model", default="base")
+    bs.add_argument("--language", default=None)
+    bs.add_argument("--no-faces", action="store_true")
+    bs.add_argument("--no-scenes", action="store_true")
+    bs.set_defaults(func=cmd_batch)
+    bs = bsub.add_parser("render", parents=[common])
+    bs.add_argument("runs", nargs="+")
+    bs.add_argument("--workers", type=int, default=1)
+    bs.add_argument("--preview", action="store_true")
+    bs.add_argument("--threads", type=int, default=None)
+    bs.set_defaults(func=cmd_batch)
 
     return p
 

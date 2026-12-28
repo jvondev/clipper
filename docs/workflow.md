@@ -108,13 +108,29 @@ Each variant is a normal run with the chosen unit as the new cold-open hook.
 
 ```bash
 clipper ledger list
+clipper ledger check --idea "you need a paid skill, not money"
 clipper mark r-20261228-skill-not-money posted --platform tiktok --url https://www.tiktok.com/@you/video/123
 clipper pull youtube --run r-20261228-skill-not-money --url https://youtube.com/shorts/abc12345678   # needs YOUTUBE_API_KEY
+clipper pull auth --client-id ID --client-secret SECRET      # once: Google device-flow login for the Analytics API
+clipper pull retention --run r-20261228-skill-not-money --video-id abc12345678
 clipper pull csv --run r-20261228-skill-not-money --file metrics.csv
 clipper learn report
 clipper learn fit
 clipper score r-20261228-skill-not-money
 clipper ledger export
+```
+
+## 11. Batch and MCP
+
+```bash
+# index several raw files in one call (same transcript options apply to all except --transcript)
+clipper batch index ep01.mp4 ep02.mp4 --asr --model base
+
+# render several runs in parallel workers (1-4)
+clipper batch render r-20261228-a r-20261228-b r-20261228-c --workers 2
+
+# optional: expose the same commands as MCP tools over stdio
+clipper mcp
 ```
 
 ## One-command checklist for a routine

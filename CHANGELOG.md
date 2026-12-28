@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.0 - 2026-12-28
+
+### Added
+
+- **Beat cache**: rendering is now two FFmpeg steps — one cached beat master per segment (crop, scale, speed, fades; keyed by source hash + range + crop + speed + output size/fps + fades) and one assembly pass (concat, captions, SFX, music ducking, loudness master). `render.json` reports `beats`, `cache_hits`, `cache_misses`; `render --no-cache` recomputes.
+- **batch**: `batch index <targets...>` (ingest + index several sources, per-target errors collected) and `batch render <runs...> --workers N` (1-4 parallel renders with a summary table).
+- **MCP server**: `clipper mcp` — stdio JSON-RPC 2.0 (`initialize`, `tools/list`, `tools/call`, `ping`) with 14 tools for agent clients, returning the CLI's JSON output and `isError` on non-zero exits.
+- **YouTube OAuth device flow**: `pull auth --client-id ... --client-secret ...` prints URL + code, polls, saves `.clipper/youtube_token.json`; `pull retention` uses and refreshes the saved token automatically; `YOUTUBE_OAUTH_TOKEN` env still takes precedence.
+- **Retention-aware learning**: `learn report/fit` summarize retention curves (average + 25/50/75% checkpoints) alongside views; `scorer.json` stores retention lifts; `score` adds `retention_forecast`.
+
+### Tests
+
+- 38 tests: beat key/filter/assembly unit tests; OAuth device flow, denial and refresh (mocked HTTP); retention summarization + fit; end-to-end music-ducking render; cache hits on re-render and variants; batch render with 2 workers; batch index; MCP stdio handshake / tools list / tool call / unknown tool / unknown method.
+
 ## 0.1.0 - 2026-12-28
 
 First complete release of the local, agent-driven clipping pipeline.
